@@ -1,0 +1,22 @@
+# Ambiente virtuale Python
+venv/
+.venv/
+env/
+
+# Cache Python
+__pycache__/
+*.pyc
+
+# File di output generati dal tool (non vanno versionati)
+*.xlsx
+!esempio_output_VAITM.xlsx
+nrt_result.xlsx
+risultato*.xlsx
+
+# File temporanei / editor
+.DS_Store
+.idea/
+.vscode/
+
+# File Streamlit locali
+.streamlit/secrets.toml
