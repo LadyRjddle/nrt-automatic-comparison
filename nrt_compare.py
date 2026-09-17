@@ -14,12 +14,10 @@ arricchito con:
   - righe presenti solo in A o solo in B
   - un riepilogo per colonna (% di match)
 
-Autore: generato con Claude per automatizzare gli NRT manuali del team BW.
-"""
-
 from __future__ import annotations
 
 import math
+import warnings
 import datetime as dt
 from dataclasses import dataclass, field
 from typing import Optional, Union
@@ -212,6 +210,106 @@ class ComparisonResult:
     name_b: str
 
 
+def _is_date_like(v) -> bool:
+    return isinstance(v, (dt.datetime, dt.date, pd.Timestamp)) and not isinstance(v, bool)
+
+
+def _compare_column_vectorized(
+    sa: pd.Series, sb: pd.Series, tol: ToleranceConfig
+) -> tuple[pd.Series, pd.Series]:
+    """Confronta una colonna intera in un colpo solo (vettorizzato con pandas/numpy),
+    invece di ciclare cella per cella in Python. Ritorna (status, dettaglio) come Series
+    allineate all'indice di sa/sb. Stessa logica di compare_values, riscritta per velocita'
+    su dataset grandi (10.000+ righe): le operazioni girano a livello di pandas/numpy invece
+    che con un ciclo Python per ogni singola cella.
+    """
+    idx = sa.index
+    blank_a = sa.isna() | sa.astype(str).str.strip().eq("")
+    blank_b = sb.isna() | sb.astype(str).str.strip().eq("")
+    both_blank = blank_a & blank_b
+    xor_blank = blank_a ^ blank_b
+
+    # --- tentativo numerico (vettorizzato, con fallback per formati IT tipo 1.234,56) ---
+    numeric_a = pd.to_numeric(sa, errors="coerce")
+    numeric_b = pd.to_numeric(sb, errors="coerce")
+    retry_a = numeric_a.isna() & ~blank_a
+    retry_b = numeric_b.isna() & ~blank_b
+    if retry_a.any():
+        numeric_a.loc[retry_a] = sa[retry_a].apply(_to_number).astype(float)
+    if retry_b.any():
+        numeric_b.loc[retry_b] = sb[retry_b].apply(_to_number).astype(float)
+    both_numeric = numeric_a.notna() & numeric_b.notna()
+
+    # --- tentativo data (solo su valori che sono gia' date o stringhe, mai su numeri puri) ---
+    date_candidate_a = sa.where(sa.apply(_is_date_like) | sa.apply(lambda v: isinstance(v, str)))
+    date_candidate_b = sb.where(sb.apply(_is_date_like) | sb.apply(lambda v: isinstance(v, str)))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        datetime_a = pd.to_datetime(date_candidate_a, errors="coerce", dayfirst=True, format="mixed")
+        datetime_b = pd.to_datetime(date_candidate_b, errors="coerce", dayfirst=True, format="mixed")
+    both_datetime = (~both_numeric) & datetime_a.notna() & datetime_b.notna()
+
+    status = pd.Series("MISMATCH", index=idx, dtype=object)
+    detail = pd.Series("", index=idx, dtype=object)
+
+    status[both_blank] = "MATCH"
+
+    # numerico
+    diff_num = (numeric_a - numeric_b).abs()
+    within_abs = diff_num <= tol.numeric_abs_tolerance
+    if tol.numeric_pct_tolerance is not None:
+        base = pd.concat([numeric_a.abs(), numeric_b.abs()], axis=1).max(axis=1).clip(lower=1e-9)
+        within_pct = (diff_num / base) <= tol.numeric_pct_tolerance
+    else:
+        within_pct = pd.Series(False, index=idx)
+    tol_num_ok = within_abs | within_pct
+
+    exact_num = both_numeric & (diff_num == 0)
+    tol_num = both_numeric & (diff_num > 0) & tol_num_ok
+    mismatch_num = both_numeric & (diff_num > 0) & (~tol_num_ok)
+    status[exact_num] = "MATCH"
+    status[tol_num] = "TOLERANCE"
+    status[mismatch_num] = "MISMATCH"
+    num_detail_mask = both_numeric & (diff_num > 0)
+    if num_detail_mask.any():
+        detail[num_detail_mask] = diff_num[num_detail_mask].apply(lambda x: f"scarto numerico = {x:g}")
+
+    # date
+    diff_days = (datetime_a - datetime_b).abs().dt.total_seconds() / 86400.0
+    exact_date = both_datetime & (diff_days == 0)
+    tol_date = both_datetime & (diff_days > 0) & (diff_days <= tol.date_tolerance_days)
+    mismatch_date = both_datetime & (diff_days > 0) & (diff_days > tol.date_tolerance_days)
+    status[exact_date] = "MATCH"
+    status[tol_date] = "TOLERANCE"
+    status[mismatch_date] = "MISMATCH"
+    date_detail_mask = both_datetime & (diff_days > 0)
+    if date_detail_mask.any():
+        detail[date_detail_mask] = diff_days[date_detail_mask].apply(lambda x: f"scarto date = {x:g} giorni")
+
+    # fallback testuale
+    remaining = ~both_blank & ~xor_blank & ~both_numeric & ~both_datetime
+    if remaining.any():
+        str_a = sa.astype(str)
+        str_b = sb.astype(str)
+        if tol.trim_whitespace:
+            str_a = str_a.str.strip()
+            str_b = str_b.str.strip()
+        if tol.case_insensitive:
+            str_a = str_a.str.lower()
+            str_b = str_b.str.lower()
+        eq_str = (str_a == str_b) & remaining
+        mismatch_str = remaining & ~eq_str
+        status[eq_str] = "MATCH"
+        status[mismatch_str] = "MISMATCH"
+        detail[mismatch_str] = "valori testuali diversi"
+
+    # vuoto vs valorizzato ha sempre precedenza (coerente con compare_values)
+    status[xor_blank] = "MISMATCH"
+    detail[xor_blank] = "un valore e' vuoto e l'altro no"
+
+    return status, detail
+
+
 def compare_datasets(
     df_a: pd.DataFrame,
     df_b: pd.DataFrame,
@@ -223,6 +321,10 @@ def compare_datasets(
 ) -> ComparisonResult:
     """Confronta due dataset seguendo la stessa logica del template NRT manuale:
     allineamento per chiave, confronto colonna per colonna, conteggio differenze.
+
+    Nota implementativa: il confronto e' vettorizzato colonna per colonna
+    (vedi _compare_column_vectorized) invece che cella per cella in un doppio
+    ciclo Python, per reggere bene anche dataset da 10.000+ righe.
     """
     tolerance = tolerance or ToleranceConfig()
 
@@ -252,51 +354,54 @@ def compare_datasets(
     else:
         columns_to_compare = [c for c in columns_to_compare if c in df_a.columns and c in df_b.columns]
 
-    result_rows = []
-    diff_rows = []
-    col_stats = {c: {"MATCH": 0, "TOLERANCE": 0, "MISMATCH": 0} for c in columns_to_compare}
+    n_common = len(common_keys)
+    a_common = a_idx.loc[common_keys]
+    b_common = b_idx.loc[common_keys]
 
-    for key in common_keys:
-        row_a = a_idx.loc[key]
-        row_b = b_idx.loc[key]
-        # set_index puo' ritornare Series (riga singola) - garantito dall'unicita' controllata sopra
-        out_row = {"KEY": key}
-        for col in columns_to_compare:
-            va = row_a[col] if col in row_a else None
-            vb = row_b[col] if col in row_b else None
-            col_tol = tolerance.for_column(col)
-            status, detail = compare_values(va, vb, col_tol)
-            out_row[col] = status
-            col_stats[col][status] += 1
-            if status != "MATCH":
-                diff_rows.append({
-                    "KEY": key,
-                    "COLONNA": col,
-                    f"VALORE_{name_a}": va,
-                    f"VALORE_{name_b}": vb,
-                    "ESITO": status,
-                    "DETTAGLIO": detail,
-                })
-        result_rows.append(out_row)
+    result_data = {"KEY": common_keys.to_numpy()}
+    diff_frames = []
+    summary_rows = []
 
-    result_df = pd.DataFrame(result_rows)
-    differences_df = pd.DataFrame(diff_rows)
+    for col in columns_to_compare:
+        sa = a_common[col] if col in a_common.columns else pd.Series([None] * n_common, index=common_keys)
+        sb = b_common[col] if col in b_common.columns else pd.Series([None] * n_common, index=common_keys)
+        col_tol = tolerance.for_column(col)
+
+        status, detail = _compare_column_vectorized(sa, sb, col_tol)
+        result_data[col] = status.to_numpy()
+
+        counts = status.value_counts()
+        n_match = int(counts.get("MATCH", 0))
+        n_tol = int(counts.get("TOLERANCE", 0))
+        n_mismatch = int(counts.get("MISMATCH", 0))
+        summary_rows.append({
+            "COLONNA": col,
+            "MATCH": n_match,
+            "TOLLERANZA": n_tol,
+            "MISMATCH": n_mismatch,
+            "% MATCH (incl. tolleranza)": round((n_match + n_tol) / max(n_common, 1) * 100, 2),
+        })
+
+        non_match = status != "MATCH"
+        if non_match.any():
+            diff_frames.append(pd.DataFrame({
+                "KEY": common_keys[non_match.to_numpy()],
+                "COLONNA": col,
+                f"VALORE_{name_a}": sa[non_match].to_numpy(),
+                f"VALORE_{name_b}": sb[non_match].to_numpy(),
+                "ESITO": status[non_match].to_numpy(),
+                "DETTAGLIO": detail[non_match].to_numpy(),
+            }))
+
+    result_df = pd.DataFrame(result_data)
+    differences_df = (
+        pd.concat(diff_frames, ignore_index=True) if diff_frames
+        else pd.DataFrame(columns=["KEY", "COLONNA", f"VALORE_{name_a}", f"VALORE_{name_b}", "ESITO", "DETTAGLIO"])
+    )
 
     missing_in_b = df_a[df_a["__KEY__"].isin(only_a_keys)].drop(columns="__KEY__")
     missing_in_a = df_b[df_b["__KEY__"].isin(only_b_keys)].drop(columns="__KEY__")
 
-    n_common = len(common_keys)
-    summary_rows = []
-    for col in columns_to_compare:
-        st = col_stats[col]
-        n = max(n_common, 1)
-        summary_rows.append({
-            "COLONNA": col,
-            "MATCH": st["MATCH"],
-            "TOLLERANZA": st["TOLERANCE"],
-            "MISMATCH": st["MISMATCH"],
-            "% MATCH (incl. tolleranza)": round((st["MATCH"] + st["TOLERANCE"]) / n * 100, 2),
-        })
     summary_df = pd.DataFrame(summary_rows).sort_values("MISMATCH", ascending=False)
 
     return ComparisonResult(
