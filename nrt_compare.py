@@ -14,6 +14,9 @@ arricchito con:
   - righe presenti solo in A o solo in B
   - un riepilogo per colonna (% di match)
 
+Autore: generato con Claude per automatizzare gli NRT manuali del team BW.
+"""
+
 from __future__ import annotations
 
 import math
