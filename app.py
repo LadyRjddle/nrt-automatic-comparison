@@ -239,28 +239,107 @@ with tab_kpi:
         "di regole (filtro, dimensioni, formula, aggregazione), e confronta i risultati con tolleranza."
     )
 
-    st.markdown("##### 1 · Carica la tabella regole")
-    rules_file = st.file_uploader(
-        "File Excel con il foglio 'Regole KPI' (e opzionalmente 'Variabili')",
-        type=["xlsx"], key="kpi_rules_file",
+    st.markdown("##### 1 · Definisci i KPI da confrontare")
+
+    rules_mode = st.radio(
+        "Come vuoi definire le regole?",
+        ["⚡ Costruisci qui (veloce, senza Excel)", "📄 Carica un file Excel"],
+        horizontal=True, key="kpi_rules_mode",
     )
 
     rules_df = None
-    if rules_file is not None:
-        try:
-            import openpyxl
-            rules_file.seek(0)
-            wb = openpyxl.load_workbook(rules_file, read_only=True)
-            sheet_names = wb.sheetnames
-            rules_file.seek(0)
-            default_sheet = "Regole KPI" if "Regole KPI" in sheet_names else sheet_names[0]
-            rules_sheet = st.selectbox("Foglio regole", sheet_names, index=sheet_names.index(default_sheet), key="kpi_rules_sheet")
-            rules_file.seek(0)
-            rules_df = pd.read_excel(rules_file, sheet_name=rules_sheet)
-            rules_df = rules_df.dropna(how="all")
-            st.dataframe(rules_df, use_container_width=True, height=220)
-        except Exception as e:
-            st.error(f"Errore nella lettura del file regole: {e}")
+
+    RULE_COLUMNS = ["KPI", "FILTRO (WHERE)", "DIMENSIONI (GROUP BY)", "MISURA", "FORMULA",
+                     "AGGREGAZIONE", "CARATTERISTICHE DI RIFERIMENTO", "TOLLERANZA", "NOTE"]
+
+    AGGREGAZIONI_DISPONIBILI = [
+        "somma", "media", "conteggio", "conteggio distinto", "minimo", "massimo",
+        "media (tutti i valori)", "media (valori diversi da zero)", "mediana",
+        "primo valore", "ultimo valore", "deviazione standard", "varianza",
+        "contatore (tutti i valori)", "contatore (valori diversi da zero)",
+    ]
+
+    TEMPLATES = {
+        "Somma semplice": {"FILTRO (WHERE)": "", "MISURA": "", "FORMULA": "", "AGGREGAZIONE": "somma", "CARATTERISTICHE DI RIFERIMENTO": "", "TOLLERANZA": "1%"},
+        "Conteggio documenti": {"FILTRO (WHERE)": "", "MISURA": "", "FORMULA": "", "AGGREGAZIONE": "conteggio distinto", "CARATTERISTICHE DI RIFERIMENTO": "", "TOLLERANZA": "0"},
+        "Key figure ristretta (con filtro)": {"FILTRO (WHERE)": "PAESE == 'DE'", "MISURA": "", "FORMULA": "", "AGGREGAZIONE": "somma", "CARATTERISTICHE DI RIFERIMENTO": "", "TOLLERANZA": "1%"},
+        "Formula con IF/NDIV0": {"FILTRO (WHERE)": "", "MISURA": "", "FORMULA": "IF(colonna_a + colonna_b > 0, colonna_a, 0)", "AGGREGAZIONE": "somma", "CARATTERISTICHE DI RIFERIMENTO": "", "TOLLERANZA": "1%"},
+        "Media con aggregazione con eccezione": {"FILTRO (WHERE)": "", "MISURA": "", "FORMULA": "", "AGGREGAZIONE": "media (tutti i valori)", "CARATTERISTICHE DI RIFERIMENTO": "CLIENTE", "TOLLERANZA": "5%"},
+    }
+
+    if rules_mode.startswith("⚡"):
+        if "kpi_builder_rows" not in st.session_state:
+            st.session_state.kpi_builder_rows = pd.DataFrame(columns=RULE_COLUMNS)
+
+        st.caption("Scegli un tipo di KPI per aggiungere una riga già pre-impostata, poi modifica solo i campi che ti servono (nome, colonne, valori).")
+        tcols = st.columns(len(TEMPLATES))
+        for tcol, (label, values) in zip(tcols, TEMPLATES.items()):
+            if tcol.button(label, key=f"tpl_{label}", use_container_width=True):
+                new_row = {"KPI": f"Nuovo KPI ({label})", "DIMENSIONI (GROUP BY)": "", "NOTE": ""}
+                new_row.update(values)
+                st.session_state.kpi_builder_rows = pd.concat(
+                    [st.session_state.kpi_builder_rows, pd.DataFrame([new_row])[RULE_COLUMNS]],
+                    ignore_index=True,
+                )
+
+        edited = st.data_editor(
+            st.session_state.kpi_builder_rows,
+            use_container_width=True,
+            num_rows="dynamic",
+            height=260,
+            column_config={
+                "AGGREGAZIONE": st.column_config.SelectboxColumn("AGGREGAZIONE", options=AGGREGAZIONI_DISPONIBILI, width="medium"),
+                "FORMULA": st.column_config.TextColumn("FORMULA", help="Es: IF(colonna_a + colonna_b > 0, colonna_a, 0) — funzioni: IF, NDIV0, NOERR, ABS, MAX, MIN, SQRT"),
+                "FILTRO (WHERE)": st.column_config.TextColumn("FILTRO (WHERE)", help="Es: STATO != 'ANNULLATO' AND PAESE == 'DE'"),
+                "DIMENSIONI (GROUP BY)": st.column_config.TextColumn("DIMENSIONI (GROUP BY)", help="Nomi colonna separati da virgola, es: REGIONE, CLIENTE"),
+                "CARATTERISTICHE DI RIFERIMENTO": st.column_config.TextColumn("CARATTERISTICHE DI RIFERIMENTO", help="Solo per aggregazioni con eccezione, es: CLIENTE"),
+                "TOLLERANZA": st.column_config.TextColumn("TOLLERANZA", help="Numero assoluto (es. 50) o percentuale (es. 1%)"),
+            },
+            key="kpi_data_editor",
+        )
+        st.session_state.kpi_builder_rows = edited
+        rules_df = edited[edited["KPI"].astype(str).str.strip().ne("")].copy()
+
+    else:
+        rules_file = st.file_uploader(
+            "File Excel con il foglio 'Regole KPI' (e opzionalmente 'Variabili')",
+            type=["xlsx"], key="kpi_rules_file",
+        )
+        if rules_file is not None:
+            try:
+                import openpyxl
+                rules_file.seek(0)
+                wb = openpyxl.load_workbook(rules_file, read_only=True)
+                sheet_names = wb.sheetnames
+                rules_file.seek(0)
+                default_sheet = "Regole KPI" if "Regole KPI" in sheet_names else sheet_names[0]
+                rules_sheet = st.selectbox("Foglio regole", sheet_names, index=sheet_names.index(default_sheet), key="kpi_rules_sheet")
+                rules_file.seek(0)
+                rules_df = pd.read_excel(rules_file, sheet_name=rules_sheet)
+                rules_df = rules_df.dropna(how="all")
+                st.dataframe(rules_df, use_container_width=True, height=220)
+
+                if "Variabili" in sheet_names:
+                    rules_file.seek(0)
+                    auto_vars = pd.read_excel(rules_file, sheet_name="Variabili").dropna(how="all")
+                    if not auto_vars.empty:
+                        st.session_state.kpi_variables_rows = auto_vars
+            except Exception as e:
+                st.error(f"Errore nella lettura del file regole: {e}")
+
+    with st.expander("🔧 Variabili (esercizio fiscale, periodo...) — opzionale, solo se usate nelle regole con $NOME"):
+        if "kpi_variables_rows" not in st.session_state:
+            st.session_state.kpi_variables_rows = pd.DataFrame(columns=["Nome variabile", "Valore per questo test"])
+        variables_edited = st.data_editor(
+            st.session_state.kpi_variables_rows,
+            use_container_width=True, num_rows="dynamic", height=140, key="kpi_variables_editor",
+        )
+        st.session_state.kpi_variables_rows = variables_edited
+        st.caption("Per usarle, scrivi $NOME_VARIABILE dentro FILTRO o FORMULA (es: ESERCIZIO == $ESERCIZIO_FISCALE).")
+
+    variables_df = st.session_state.kpi_variables_rows[
+        st.session_state.kpi_variables_rows["Nome variabile"].astype(str).str.strip().ne("")
+    ] if not st.session_state.kpi_variables_rows.empty else None
 
     st.markdown("##### 2 · Carica i dataset grezzi")
     col1, col2 = st.columns(2)
@@ -300,7 +379,7 @@ with tab_kpi:
         except Exception as e:
             st.error(f"Errore nella lettura dei dataset: {e}")
 
-    if df_prod is not None and df_test is not None and rules_df is not None:
+    if df_prod is not None and df_test is not None and rules_df is not None and not rules_df.empty:
         st.success(f"Produzione: {df_prod.shape[0]} righe — Test: {df_test.shape[0]} righe — {len(rules_df)} regole caricate")
 
         st.markdown("##### 3 · Colonna chiave record (per il drill-down)")
@@ -315,7 +394,7 @@ with tab_kpi:
         if run_kpi:
             with st.spinner("Calcolo dei KPI in corso..."):
                 try:
-                    results = run_kpi_comparison(df_prod, df_test, rules_df, record_key_col=record_key_col)
+                    results = run_kpi_comparison(df_prod, df_test, rules_df, record_key_col=record_key_col, variables_df=variables_df)
                 except Exception as e:
                     st.error(f"Errore durante il calcolo: {e}")
                     st.stop()
@@ -370,4 +449,4 @@ with tab_kpi:
                     key="kpi_download",
                 )
     else:
-        st.info("Carica la tabella regole e i due dataset grezzi (produzione e test) per continuare.")
+        st.info("Definisci almeno un KPI (con il costruttore rapido o un file Excel) e carica i due dataset grezzi (produzione e test) per continuare.")
