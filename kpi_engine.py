@@ -62,10 +62,23 @@ def _bex_noerr(valore, fallback=0):
     return np.where(np.isnan(valore) | np.isinf(valore), fallback, valore)
 
 
+def _bex_delta(valore):
+    """Come DELTA di BEx: 1 se il valore e' diverso da 0, altrimenti 0."""
+    valore = np.asarray(valore, dtype=float)
+    return np.where(valore != 0, 1, 0)
+
+
+def _bex_count(valore):
+    """Come COUNT di BEx: 1 se il valore e' diverso da 0, altrimenti 0 (si somma poi per contare)."""
+    return _bex_delta(valore)
+
+
 _SAFE_FUNCTIONS = {
     "IF": _bex_if,
     "NDIV0": _bex_ndiv0,
     "NOERR": _bex_noerr,
+    "DELTA": _bex_delta,
+    "COUNT": _bex_count,
     "ABS": np.abs,
     "MAX": np.maximum,
     "MIN": np.minimum,
@@ -77,32 +90,74 @@ _SAFE_FUNCTIONS = {
 }
 
 
-def _apply_where(df: pd.DataFrame, where: str) -> pd.DataFrame:
-    """Applica il filtro scritto in linguaggio 'stile Excel' (AND/OR maiuscolo)
-    traducendolo nella sintassi che pandas.query() si aspetta.
+def parse_variables(variables_df: pd.DataFrame | None) -> dict:
+    """Legge il foglio 'Variabili' (Nome variabile | Valore per questo test) e
+    lo trasforma in un dizionario {nome: valore}, per la sostituzione dentro
+    FILTRO e FORMULA. Se il valore e' numerico lo tiene come numero, altrimenti
+    come stringa (per poterlo confrontare correttamente).
+    """
+    variables = {}
+    if variables_df is None or variables_df.empty:
+        return variables
+    name_col = variables_df.columns[0]
+    value_col = variables_df.columns[1]
+    for _, row in variables_df.iterrows():
+        name = row.get(name_col)
+        if pd.isna(name) or str(name).strip() == "":
+            continue
+        value = row.get(value_col)
+        variables[str(name).strip()] = value
+    return variables
+
+
+def _substitute_variables(expr: str, variables: dict) -> str:
+    """Sostituisce i riferimenti a variabili (scritte come $NOME_VARIABILE)
+    dentro FILTRO/FORMULA con il valore concreto definito nel foglio Variabili.
+    Una stringa viene racchiusa tra apici, un numero resta cosi' com'e'.
+    """
+    if not expr or not variables:
+        return expr
+    for name, value in variables.items():
+        placeholder = f"${name}"
+        if placeholder in expr:
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                literal = str(value)
+            else:
+                literal = "'" + str(value).replace("'", "\\'") + "'"
+            expr = expr.replace(placeholder, literal)
+    return expr
+
+
+def _apply_where(df: pd.DataFrame, where: str, variables: dict | None = None) -> pd.DataFrame:
+    """Applica il filtro scritto in linguaggio 'stile Excel' (AND/OR maiuscolo),
+    risolvendo prima eventuali variabili ($NOME), poi traducendolo nella
+    sintassi che pandas.query() si aspetta.
     """
     if not where or str(where).strip() == "":
         return df
-    expr = where.replace(" AND ", " and ").replace(" OR ", " or ")
+    expr = _substitute_variables(str(where), variables or {})
+    expr = expr.replace(" AND ", " and ").replace(" OR ", " or ")
     return df.query(expr)
 
 
-def _evaluate_measure(subset: pd.DataFrame, rule: dict) -> pd.Series:
+def _evaluate_measure(subset: pd.DataFrame, rule: dict, variables: dict | None = None) -> pd.Series:
     """Calcola la colonna misura da usare nell'aggregazione: o e' direttamente
     una colonna esistente (campo MISURA), oppure - se e' presente il campo
     FORMULA - la calcola valutando l'espressione stile BEx (IF, NDIV0, NOERR,
-    funzioni matematiche, operatori normali) sulle colonne del dataset.
+    DELTA, COUNT, funzioni matematiche, operatori normali), risolvendo prima
+    eventuali variabili, sulle colonne del dataset.
     """
     formula = rule.get("FORMULA")
     if formula is not None and str(formula).strip() and str(formula).lower() != "nan":
+        formula_risolta = _substitute_variables(str(formula), variables or {})
         namespace = {col: subset[col] for col in subset.columns}
         namespace.update(_SAFE_FUNCTIONS)
-        risultato = eval(str(formula), {"__builtins__": {}}, namespace)  # noqa: S307 - namespace ristretto
+        risultato = eval(formula_risolta, {"__builtins__": {}}, namespace)  # noqa: S307 - namespace ristretto
         return pd.Series(risultato, index=subset.index).astype(float)
     return subset[rule["MISURA"]]
 
 
-def compute_kpi(df_raw: pd.DataFrame, rule: dict, record_key_col: str) -> pd.DataFrame:
+def compute_kpi(df_raw: pd.DataFrame, rule: dict, record_key_col: str, variables: dict | None = None) -> pd.DataFrame:
     """Calcola UN KPI (una riga della tabella regole) su un dataset grezzo.
 
     Ritorna un DataFrame indicizzato dalla combinazione delle dimensioni,
@@ -118,8 +173,8 @@ def compute_kpi(df_raw: pd.DataFrame, rule: dict, record_key_col: str) -> pd.Dat
     dims = [d.strip() for d in rule["DIMENSIONI (GROUP BY)"].split(",") if d.strip()]
     agg_ita = str(rule["AGGREGAZIONE"]).strip().lower()
 
-    subset = _apply_where(df_raw, rule.get("FILTRO (WHERE)", "")).copy()
-    subset["__MISURA__"] = _evaluate_measure(subset, rule)
+    subset = _apply_where(df_raw, rule.get("FILTRO (WHERE)", ""), variables).copy()
+    subset["__MISURA__"] = _evaluate_measure(subset, rule, variables)
 
     ref_chars_raw = rule.get("CARATTERISTICHE DI RIFERIMENTO")
     has_exception_agg = ref_chars_raw is not None and str(ref_chars_raw).strip() not in ("", "nan")
@@ -164,6 +219,7 @@ def run_kpi_comparison(
     rules_df: pd.DataFrame,
     record_key_col: str,
     default_tolerance: ToleranceConfig | None = None,
+    variables_df: pd.DataFrame | None = None,
 ) -> dict:
     """Esegue tutte le regole della tabella e ritorna un dizionario con tutti
     i pezzi del report (stessa logica della v1 - nrt_report):
@@ -172,8 +228,12 @@ def run_kpi_comparison(
       - 'solo_test'        : combinazioni di dimensioni presenti solo in test
       - 'riepilogo'        : conteggio MATCH/TOLERANCE/MISMATCH per KPI
       - 'config'           : le tolleranze effettivamente usate per KPI
+
+    variables_df: il foglio 'Variabili' (Nome variabile | Valore per questo test),
+    usato per risolvere i riferimenti $NOME_VARIABILE dentro FILTRO e FORMULA.
     """
     tolerance = default_tolerance or ToleranceConfig()
+    variables = parse_variables(variables_df)
     report_rows = []
     solo_prod_rows = []
     solo_test_rows = []
@@ -186,11 +246,13 @@ def run_kpi_comparison(
         kpi_name = rule["KPI"]
         dims = [d.strip() for d in rule["DIMENSIONI (GROUP BY)"].split(",") if d.strip()]
 
-        kpi_prod = compute_kpi(df_prod, rule, record_key_col)
-        kpi_test = compute_kpi(df_test, rule, record_key_col)
+        kpi_prod = compute_kpi(df_prod, rule, record_key_col, variables)
+        kpi_test = compute_kpi(df_test, rule, record_key_col, variables)
 
         # tolleranza specifica della regola, se indicata (assoluta o %)
         tol_str = str(rule.get("TOLLERANZA", "0")).strip()
+        if tol_str.lower() in ("", "nan", "none"):
+            tol_str = "0"
         if tol_str.endswith("%"):
             rule_tol = ToleranceConfig(numeric_pct_tolerance=float(tol_str.rstrip("%")) / 100)
         else:
