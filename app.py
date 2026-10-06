@@ -421,8 +421,11 @@ with tab_kpi:
                     return f"background-color: {colors.get(val, '')}"
 
                 st.markdown("**Confronto completo**")
+                styler = confronto.style
+                # pandas >= 2.1 ha rinominato applymap in map (e in pandas 3.x applymap e' stato rimosso)
+                style_fn = styler.map if hasattr(styler, "map") else styler.applymap
                 st.dataframe(
-                    confronto.style.applymap(_color_esito, subset=["Esito"]),
+                    style_fn(_color_esito, subset=["Esito"]),
                     use_container_width=True, height=320,
                 )
 
