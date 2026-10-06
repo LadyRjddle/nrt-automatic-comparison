@@ -133,9 +133,10 @@ def _apply_where(df: pd.DataFrame, where: str, variables: dict | None = None) ->
     risolvendo prima eventuali variabili ($NOME), poi traducendolo nella
     sintassi che pandas.query() si aspetta.
     """
-    if not where or str(where).strip() == "":
+    where_str = "" if (where is None or (isinstance(where, float) and pd.isna(where))) else str(where).strip()
+    if where_str == "" or where_str.lower() == "nan":
         return df
-    expr = _substitute_variables(str(where), variables or {})
+    expr = _substitute_variables(where_str, variables or {})
     expr = expr.replace(" AND ", " and ").replace(" OR ", " or ")
     return df.query(expr)
 
